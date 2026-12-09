@@ -52,7 +52,7 @@ use super::{
 
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
+    is_within_click_distance, key_down_from_xkb, keystroke_from_xkb, keystroke_underlying_dead_key,
     log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
@@ -1159,9 +1159,10 @@ impl X11Client {
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
-                let keystroke = {
+                let (keystroke, prefer_character_input) = {
                     let code = event.detail.into();
-                    let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
+                    let (mut keystroke, prefer_character_input) =
+                        key_down_from_xkb(&key_event_state, modifiers, code);
                     let keysym = key_event_state.key_get_one_sym(code);
 
                     if keysym.is_modifier_key() {
@@ -1205,13 +1206,13 @@ impl X11Client {
                         }
                         state.compose_state = Some(compose_state);
                     }
-                    keystroke
+                    (keystroke, prefer_character_input)
                 };
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
                     is_held: false,
-                    prefer_character_input: false,
+                    prefer_character_input,
                 }));
             }
             Event::KeyRelease(event) => {
@@ -3099,6 +3100,35 @@ mod tests {
         );
         // Assert the latched level 3 still produces the ellipsis character.
         assert_eq!(key_event_state.key_get_utf8(keycode), "\u{2026}");
+    }
+
+    #[test]
+    fn altgr_text_is_kept_with_ctrl_held() {
+        let keymap = test_keymap("de");
+        let server_state = xkbc::State::new(&keymap);
+        let altgr = xproto::KeyButMask::MOD5;
+        let ctrl = xproto::KeyButMask::CONTROL;
+        let key_down = |key: &str, mask| {
+            let keycode = keymap.key_by_name(key).expect("test key should exist");
+            let key_event_state = xkb_state_for_key_event(&server_state, mask);
+            key_down_from_xkb(&key_event_state, modifiers_from_state(mask), keycode)
+        };
+
+        // AltGr+Q, AltGr+7 and AltGr+E type "@", "{" and "€", with or without Ctrl.
+        for (key, text) in [("AD01", "@"), ("AE07", "{"), ("AD03", "€")] {
+            for mask in [altgr, ctrl | altgr] {
+                let (keystroke, prefer_character_input) = key_down(key, mask);
+                assert_eq!(keystroke.key_char.as_deref(), Some(text), "{key} {mask:?}");
+                assert!(prefer_character_input, "{key} {mask:?}");
+            }
+        }
+
+        // Ctrl+Q, and Ctrl+AltGr+Space, where AltGr selects nothing, stay shortcuts.
+        for (key, mask) in [("AD01", ctrl), ("SPCE", ctrl | altgr)] {
+            let (keystroke, prefer_character_input) = key_down(key, mask);
+            assert_eq!(keystroke.key_char, None, "{key} {mask:?}");
+            assert!(!prefer_character_input, "{key} {mask:?}");
+        }
     }
 
     // https://github.com/zed-industries/zed/pull/31193

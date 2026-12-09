@@ -1588,6 +1588,45 @@ pub(super) fn keystroke_from_xkb(
     }
 }
 
+/// Returns the keystroke for a key press, and whether it types a character
+/// selected by AltGr (XKB level 3), which should be typed even with Ctrl held.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn key_down_from_xkb(
+    state: &State,
+    modifiers: gpui::Modifiers,
+    keycode: Keycode,
+) -> (gpui::Keystroke, bool) {
+    let mut keystroke = keystroke_from_xkb(state, modifiers, keycode);
+    if !state.mod_name_is_active(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, xkb::STATE_MODS_EFFECTIVE) {
+        return (keystroke, false);
+    }
+    let keysym = state.key_get_one_sym(keycode);
+    let Some(character) = char::from_u32(xkb::keysym_to_utf32(keysym)).filter(|c| !c.is_control())
+    else {
+        return (keystroke, false);
+    };
+
+    // AltGr selected the character only if the key types something else without it.
+    let keymap = state.get_keymap();
+    let level3 = 1 << keymap.mod_get_index(xkb::MOD_NAME_ISO_LEVEL3_SHIFT);
+    let mut without_level3 = State::new(&keymap);
+    without_level3.update_mask(
+        state.serialize_mods(xkb::STATE_MODS_DEPRESSED) & !level3,
+        state.serialize_mods(xkb::STATE_MODS_LATCHED) & !level3,
+        state.serialize_mods(xkb::STATE_MODS_LOCKED) & !level3,
+        state.serialize_layout(xkb::STATE_LAYOUT_DEPRESSED),
+        state.serialize_layout(xkb::STATE_LAYOUT_LATCHED),
+        state.serialize_layout(xkb::STATE_LAYOUT_LOCKED),
+    );
+    if without_level3.key_get_one_sym(keycode) == keysym {
+        return (keystroke, false);
+    }
+
+    // `key_get_utf8` applies Ctrl to the character, turning "@" into NUL.
+    keystroke.key_char = Some(character.to_string());
+    (keystroke, true)
+}
+
 /**
  * Returns which symbol the dead key represents
  * <https://developer.mozilla.org/en-US/docs/Web/API/UI_Events/Keyboard_event_key_values#dead_keycodes_for_linux>

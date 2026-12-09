@@ -1227,8 +1227,10 @@ impl X11WindowStatePtr {
             }
         }
         if let PlatformInput::KeyDown(event) = input {
-            // only allow shift modifier when inserting text
-            if event.keystroke.modifiers.is_subset_of(&Modifiers::shift()) {
+            // Only insert text with modifiers other than shift when it was typed with AltGr.
+            if event.prefer_character_input
+                || event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
+            {
                 let mut state = self.state.borrow_mut();
                 if let Some(mut input_handler) = state.input_handler.take() {
                     if let Some(key_char) = &event.keystroke.key_char {
