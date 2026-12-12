@@ -51,9 +51,11 @@ use super::{
 };
 
 use crate::linux::{
-    DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb,
+    compose::XkbCompose,
+    cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
+    keystroke_from_xkb, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
+    open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
@@ -223,8 +225,7 @@ pub struct X11ClientState {
     pub last_modifiers_changed_event: Modifiers,
     pub last_capslock_changed_event: Capslock,
 
-    pub(crate) compose_state: Option<xkbc::compose::State>,
-    pub(crate) pre_edit_text: Option<String>,
+    compose_state: Option<XkbCompose>,
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     pub(crate) cursor_handle: cursor::Handle,
@@ -538,8 +539,7 @@ impl X11Connection {
                 ximc,
                 xim_handler,
 
-                compose_state,
-                pre_edit_text: None,
+                compose_state: compose_state.map(XkbCompose::new),
                 pre_key_char_down: None,
                 composing: false,
 
@@ -1086,7 +1086,6 @@ impl X11Client {
                 if let Some(compose_state) = state.compose_state.as_mut() {
                     compose_state.reset();
                 }
-                state.pre_edit_text.take();
                 state.restore_cursor_after_hide();
                 drop(state);
                 self.reset_ime();
@@ -1159,60 +1158,38 @@ impl X11Client {
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
-                let keystroke = {
-                    let code = event.detail.into();
-                    let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
-                    let keysym = key_event_state.key_get_one_sym(code);
-
-                    if keysym.is_modifier_key() {
-                        return Some(());
+                let code = event.detail.into();
+                let keysym = key_event_state.key_get_one_sym(code);
+                if keysym.is_modifier_key() {
+                    return Some(());
+                }
+                let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
+                let mut recheck = false;
+                if let Some(mut compose) = state.compose_state.take() {
+                    drop(state);
+                    let update = compose.feed(keysym, &mut keystroke, || window.compose_target());
+                    self.0.borrow_mut().compose_state = Some(compose);
+                    recheck = update.recheck;
+                    if let Some(text) = update.commit {
+                        window.handle_ime_commit(text);
                     }
-
-                    if let Some(mut compose_state) = state.compose_state.take() {
-                        compose_state.feed(keysym);
-                        match compose_state.status() {
-                            xkbc::Status::Composed => {
-                                state.pre_edit_text.take();
-                                keystroke.key_char = compose_state.utf8();
-                                if let Some(keysym) = compose_state.keysym() {
-                                    keystroke.key = xkbc::keysym_get_name(keysym);
-                                }
-                            }
-                            xkbc::Status::Composing => {
-                                keystroke.key_char = None;
-                                state.pre_edit_text = compose_state
-                                    .utf8()
-                                    .or(keystroke_underlying_dead_key(keysym));
-                                let pre_edit =
-                                    state.pre_edit_text.clone().unwrap_or(String::default());
-                                drop(state);
-                                window.handle_ime_preedit(pre_edit);
-                                state = self.0.borrow_mut();
-                            }
-                            xkbc::Status::Cancelled => {
-                                let pre_edit = state.pre_edit_text.take();
-                                drop(state);
-                                if let Some(pre_edit) = pre_edit {
-                                    window.handle_ime_commit(pre_edit);
-                                }
-                                if let Some(current_key) = keystroke_underlying_dead_key(keysym) {
-                                    window.handle_ime_preedit(current_key);
-                                }
-                                state = self.0.borrow_mut();
-                                compose_state.feed(keysym);
-                            }
-                            _ => {}
-                        }
-                        state.compose_state = Some(compose_state);
+                    if let Some(text) = update.mark {
+                        window.handle_ime_preedit(text);
                     }
-                    keystroke
-                };
-                drop(state);
+                } else {
+                    drop(state);
+                }
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
                     is_held: false,
                     prefer_character_input: false,
                 }));
+                if recheck {
+                    let target = window.compose_target();
+                    if let Some(compose) = self.0.borrow_mut().compose_state.as_mut() {
+                        compose.confirm_focus(target, keysym);
+                    }
+                }
             }
             Event::KeyRelease(event) => {
                 let window = self.get_window(event.event)?;
@@ -1253,12 +1230,15 @@ impl X11Client {
                     self.reset_ime();
                     window.handle_ime_unmark();
                     state = self.0.borrow_mut();
-                } else if let Some(text) = state.pre_edit_text.take() {
-                    if let Some(compose_state) = state.compose_state.as_mut() {
-                        compose_state.reset();
-                    }
+                } else if let Some((owner, text)) = state
+                    .compose_state
+                    .as_mut()
+                    .and_then(XkbCompose::finish_pre_edit)
+                {
                     drop(state);
-                    window.handle_ime_commit(text);
+                    if window.compose_target() == owner {
+                        window.handle_ime_commit(text);
+                    }
                     state = self.0.borrow_mut();
                 }
                 match button_or_scroll_from_event_detail(event.detail) {

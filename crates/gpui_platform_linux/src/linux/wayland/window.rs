@@ -33,6 +33,7 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
+use crate::linux::compose::ComposeTarget;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
@@ -1499,6 +1500,15 @@ impl WaylandWindowStatePtr {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn compose_target(&self) -> ComposeTarget {
+        let Some(mut handler) = self.state.borrow_mut().input_handler.take() else {
+            return ComposeTarget::Bindings;
+        };
+        let target = ComposeTarget::for_handler(&mut handler);
+        self.state.borrow_mut().input_handler = Some(handler);
+        target
     }
 
     pub fn handle_ime(&self, ime: ImeInput) {

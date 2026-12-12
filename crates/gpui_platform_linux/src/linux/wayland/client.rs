@@ -89,9 +89,11 @@ use super::{
 
 use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
-    capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
-    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, read_fd_with_timeout, reveal_path_internal,
+    capslock_from_xkb,
+    compose::XkbCompose,
+    cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
+    keystroke_from_xkb, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
@@ -371,7 +373,6 @@ pub(crate) struct WaylandClientState {
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
-    pre_edit_text: Option<String>,
     ime_pre_edit: Option<String>,
     ime_pre_edit_range: Option<Range<usize>>,
     composing: bool,
@@ -388,7 +389,7 @@ pub(crate) struct WaylandClientState {
     output_globals: FxHashMap<u32, ObjectId>,
     keyboard_layout: LinuxKeyboardLayout,
     keymap_state: Option<xkb::State>,
-    compose_state: Option<xkb::compose::State>,
+    compose_state: Option<XkbCompose>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
     click: ClickState,
@@ -756,7 +757,11 @@ impl WaylandClientStatePtr {
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        if state.pre_edit_text.is_some() {
+        if state
+            .compose_state
+            .as_ref()
+            .is_some_and(XkbCompose::has_pre_edit)
+        {
             return;
         }
         let Some(text_input) = state.text_input.clone() else {
@@ -1077,7 +1082,6 @@ impl WaylandConnection {
             data_device,
             primary_selection,
             text_input: None,
-            pre_edit_text: None,
             ime_pre_edit: None,
             ime_pre_edit_range: None,
             composing: false,
@@ -2055,7 +2059,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     .expect("Failed to create keymap")
                 };
                 state.keymap_state = Some(xkb::State::new(&keymap));
-                state.compose_state = get_xkb_compose_state(&xkb_context);
+                state.compose_state = get_xkb_compose_state(&xkb_context).map(XkbCompose::new);
                 drop(state);
 
                 this.handle_keyboard_layout_change();
@@ -2081,7 +2085,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     if let Some(ref mut compose) = state.compose_state {
                         compose.reset();
                     }
-                    state.pre_edit_text.take();
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
                     window.set_focused(false);
@@ -2149,46 +2152,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
+                        let mut recheck = false;
                         if let Some(mut compose) = state.compose_state.take() {
-                            compose.feed(keysym);
-                            match compose.status() {
-                                xkb::Status::Composing => {
-                                    keystroke.key_char = None;
-                                    state.pre_edit_text =
-                                        compose.utf8().or(keystroke_underlying_dead_key(keysym));
-                                    let pre_edit =
-                                        state.pre_edit_text.clone().unwrap_or(String::default());
-                                    drop(state);
-                                    focused_window
-                                        .handle_ime(ImeInput::SetMarkedText(pre_edit, None));
-                                    state = client.borrow_mut();
-                                }
-
-                                xkb::Status::Composed => {
-                                    state.pre_edit_text.take();
-                                    keystroke.key_char = compose.utf8();
-                                    if let Some(keysym) = compose.keysym() {
-                                        keystroke.key = xkb::keysym_get_name(keysym);
-                                    }
-                                }
-                                xkb::Status::Cancelled => {
-                                    let pre_edit = state.pre_edit_text.take();
-                                    let new_pre_edit = keystroke_underlying_dead_key(keysym);
-                                    state.pre_edit_text = new_pre_edit.clone();
-                                    drop(state);
-                                    if let Some(pre_edit) = pre_edit {
-                                        focused_window.handle_ime(ImeInput::InsertText(pre_edit));
-                                    }
-                                    if let Some(current_key) = new_pre_edit {
-                                        focused_window
-                                            .handle_ime(ImeInput::SetMarkedText(current_key, None));
-                                    }
-                                    compose.feed(keysym);
-                                    state = client.borrow_mut();
-                                }
-                                _ => {}
+                            drop(state);
+                            let update = compose
+                                .feed(keysym, &mut keystroke, || focused_window.compose_target());
+                            client.borrow_mut().compose_state = Some(compose);
+                            recheck = update.recheck;
+                            if let Some(text) = update.commit {
+                                focused_window.handle_ime(ImeInput::InsertText(text));
                             }
-                            state.compose_state = Some(compose);
+                            if let Some(text) = update.mark {
+                                focused_window.handle_ime(ImeInput::SetMarkedText(text, None));
+                            }
+                            state = client.borrow_mut();
                         }
                         let input = PlatformInput::KeyDown(KeyDownEvent {
                             keystroke: keystroke.clone(),
@@ -2238,6 +2215,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 
                         drop(state);
                         focused_window.handle_input(input);
+                        if recheck {
+                            let target = focused_window.compose_target();
+                            if let Some(compose) = client.borrow_mut().compose_state.as_mut() {
+                                compose.confirm_focus(target, keysym);
+                            }
+                        }
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
@@ -2541,12 +2524,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 this.enable_ime();
                                 window.handle_ime(ImeInput::UnmarkText);
                                 state = client.borrow_mut();
-                            } else if let (Some(text), Some(compose)) =
-                                (state.pre_edit_text.take(), state.compose_state.as_mut())
+                            } else if let Some((owner, text)) = state
+                                .compose_state
+                                .as_mut()
+                                .and_then(XkbCompose::finish_pre_edit)
                             {
-                                compose.reset();
                                 drop(state);
-                                window.handle_ime(ImeInput::InsertText(text));
+                                if window.compose_target() == owner {
+                                    window.handle_ime(ImeInput::InsertText(text));
+                                }
                                 state = client.borrow_mut();
                             }
                         }

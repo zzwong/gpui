@@ -2,6 +2,7 @@ use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
 use crate::linux::X11ClientStatePtr;
+use crate::linux::compose::ComposeTarget;
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
@@ -1261,6 +1262,15 @@ impl X11WindowStatePtr {
             let mut state = self.state.borrow_mut();
             state.input_handler = Some(input_handler);
         }
+    }
+
+    pub(super) fn compose_target(&self) -> ComposeTarget {
+        let Some(mut handler) = self.state.borrow_mut().input_handler.take() else {
+            return ComposeTarget::Bindings;
+        };
+        let target = ComposeTarget::for_handler(&mut handler);
+        self.state.borrow_mut().input_handler = Some(handler);
+        target
     }
 
     pub fn handle_ime_preedit(&self, text: String) {
